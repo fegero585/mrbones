@@ -1,0 +1,16 @@
+[Unit]
+Description=Mr. Bones talking skeleton
+After=pipewire.service wireplumber.service
+Wants=pipewire.service wireplumber.service
+
+[Service]
+WorkingDirectory=%h/mrbones
+EnvironmentFile=-%h/mrbones/.env
+Environment=PYTHONUNBUFFERED=1
+ExecStartPre=/bin/sh -c 'for i in $(seq 1 30); do ping -c1 -W2 api.anthropic.com >/dev/null 2>&1 && exit 0; sleep 2; done; exit 0'
+ExecStart=%h/mrbones/.venv/bin/python %h/mrbones/bones.py -p normal
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=default.target
