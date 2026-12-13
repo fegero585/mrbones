@@ -8,6 +8,7 @@ import urllib.request
 import wave
 from datetime import datetime
 from pathlib import Path
+from ddgs import DDGS
 
 import numpy as np
 import anthropic
@@ -23,7 +24,7 @@ BASS = "+8"           # higher = more low-end rumble
 OVERDRIVE = "4"       # higher = more growl (0 to 10)
 
 # ---- Jaw settings ----
-CLOSED = 10.7         # jaw shut
+CLOSED = 10.0         # jaw shut
 OPEN = 8.9            # jaw open
 STEP = 0.1            # seconds per jaw move (gives the servo time to open AND close)
 THRESHOLD = 0.2       # quieter than this = mouth closed (silence between words)
@@ -124,6 +125,39 @@ TOOLS = [
             "required": ["topic"],
         },
     },
+    {
+        "name": "sports_schedule",
+        "description": (
+            "Get a pro team's next games (day, time, TV channel) and its last score. "
+            "Use this for any question about when a game is, who a team plays, "
+            "or how they did. league is nfl, nba, nhl or mlb. team is the ESPN "
+            "abbreviation, like buf for the Buffalo Bills, nyj for the Jets, "
+            "buf for the Sabres in the nhl, nyy for the Yankees."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "league": {"type": "string", "enum": ["nfl", "nba", "nhl", "mlb"]},
+                "team": {"type": "string", "description": "ESPN team abbreviation, like buf."},
+            },
+            "required": ["league", "team"],
+        },
+    },
+    {
+        "name": "web_search",
+        "description": (
+            "Search the web for current or general information that the other "
+            "tools can't answer: news, store hours, events, prices, recent facts. "
+            "Use a short search query, like a person would type into a search box."
+        ),
+        "input_schema": {
+            "type": "object",
+            "properties": {
+                "query": {"type": "string", "description": "What to search for."},
+            },
+            "required": ["query"],
+        },
+    },
 ]
 
 # ---- Personality (prompt library) ----
@@ -151,8 +185,14 @@ SPEAKING_RULES = (
     "You can play internet radio with the play_radio tool and stop it "
     "with the stop_music tool. When you start music, say one short line "
     "introducing it. You can check the weather with the get_weather tool. "
-    "You can look up facts with the wikipedia tool. Never say that you are "
+    "You can look up facts with the wikipedia tool, game times and scores with "
+    "the sports_schedule tool, and anything else current with the web_search tool. "
+    "Never say that you are "
     "looking something up, just give the answer."
+    "The user's words come from speech recognition and may contain mistakes. "
+    "If something sounds odd, guess what they most likely meant. "
+    "If you truly can't tell, ask them to repeat it."
+
 )
 
 SYSTEM_PROMPT = PERSONALITY + " " + SPEAKING_RULES
@@ -228,6 +268,12 @@ def plan_jaw(levels):
     return plan
 
 
+def jaw_rest():
+    """Close the mouth, then stop the servo pulses so it doesn't buzz while idle."""
+    jaw.change_duty_cycle(CLOSED)
+    time.sleep(0.3)               # give the jaw time to get closed
+    jaw.change_duty_cycle(0)      # no pulses = servo goes quiet and holds by its gears
+
 def play_with_jaw(wav_path):
     """Play a sound and move the jaw along with its syllables."""
     plan = plan_jaw(loudness_levels(wav_path))
@@ -248,9 +294,10 @@ def play_with_jaw(wav_path):
         wait = start + (i + 1) * STEP - time.time()
         if wait > 0:
             time.sleep(wait)
+    #player.wait()
+    #jaw.change_duty_cycle(CLOSED)
     player.wait()
-    jaw.change_duty_cycle(CLOSED)
-
+    jaw_rest()
 
 def speak(text):
     """Make speech with Piper, then make it deep, slow and gritty with sox, then talk."""
@@ -399,6 +446,58 @@ def get_wikipedia(topic):
         return f"Found the page {title}, but it has no summary."
     return f"From the Wikipedia page {title}: {text[:1500]}"
 
+# ================= Sports schedules (ESPN, free) =================
+
+SPORTS = {"nfl": "football", "nba": "basketball", "nhl": "hockey", "mlb": "baseball"}
+
+def get_sports_schedule(league, team):
+    """Return a team's last game and next 2 games, with times in local time."""
+    league = league.lower()
+    sport = SPORTS.get(league)
+    if not sport:
+        return f"I only know these leagues: {', '.join(SPORTS)}."
+    url = (f"https://site.api.espn.com/apis/site/v2/sports/"
+           f"{sport}/{league}/teams/{team.lower()}/schedule")
+    data = fetch_json(url)
+    events = data.get("events", [])
+    if not events:
+        return f"No schedule found for {team} in the {league.upper()}."
+
+    played, upcoming = [], []
+    for event in events:
+        game = event["competitions"][0]
+        when = datetime.fromisoformat(event["date"].replace("Z", "+00:00")).astimezone()
+        day = when.strftime("%A, %B %d at %I:%M %p").replace(" 0", " ")
+        if game["status"]["type"]["completed"]:
+            scores = []
+            for side in game["competitors"]:
+                score = side.get("score", "")
+                if isinstance(score, dict):
+                    score = score.get("displayValue", "")
+                scores.append(f"{side['team']['displayName']} {score}")
+            played.append(f"Last game, {event['name']} on {day}: final score {', '.join(scores)}.")
+        else:
+            channels = [b["media"]["shortName"] for b in game.get("broadcasts", [])
+                        if b.get("media", {}).get("shortName")]
+            tv = f" on {', '.join(channels)}" if channels else ""
+            upcoming.append(f"{event['name']} on {day}{tv}.")
+
+    sentences = played[-1:]          # just the most recent finished game
+    if upcoming:
+        sentences.append("Next games: " + " ".join(upcoming[:2]))
+    return " ".join(sentences) or "No games found."
+
+
+# ================= Web search (DuckDuckGo, free) =================
+
+def web_search(query):
+    """Search the web and return the top few results as short text."""
+    results = DDGS().text(query, max_results=5, backend="brave, google, yahoo")
+    if not results:
+        return f"The web search found nothing for {query}."
+    lines = [f"{r['title']}: {r['body']}" for r in results]
+    return "Web search results: " + " | ".join(lines)
+
 
 # ================= Claude =================
 
@@ -423,9 +522,18 @@ def run_tool(name, tool_input):
         try:
             return get_wikipedia(tool_input.get("topic", ""))
         except Exception as error:
-            return f"Wikipedia could not be reached: {error}"    
+            return f"Wikipedia could not be reached: {error}"
+    if name == "sports_schedule":
+        try:
+            return get_sports_schedule(tool_input.get("league", ""), tool_input.get("team", ""))
+        except Exception as error:
+            return f"The sports schedule could not be reached: {error}"
+    if name == "web_search":
+        try:
+            return web_search(tool_input.get("query", ""))
+        except Exception as error:
+            return f"The web search could not be reached: {error}"
     return f"Unknown tool: {name}"
-
 
 def ask_claude(user_text):
     """Send a message to Claude, run any tools it asks for, and return its reply."""
@@ -462,6 +570,8 @@ def ask_claude(user_text):
 # ================= Main program =================
 
 jaw.start(CLOSED)
+time.sleep(0.3)
+jaw.change_duty_cycle(0)
 eyes(True)
 
 try:
@@ -469,15 +579,25 @@ try:
     print("Mr. Bones is awake! Say 'Hey Mister Bones' (Ctrl+C to exit).\n")
     speak("Mister Bones has risen!")
 
+    awake = False    # True = mid-conversation, no wake word needed
+
     while True:
         if USE_MIC:
-            ears.wait_for_wake_word()
-            print("[ears] wake word heard")
-            speak("Yes?")
-            time.sleep(0.5)    # let "Yes?" finish coming out of the speaker
+            just_woke = False
+            if not awake:
+                ears.wait_for_wake_word()
+                print("[ears] wake word heard")
+                speak("Yes?")
+                awake = True
+                just_woke = True
+            time.sleep(0.5)    # let his last words finish coming out of the speaker
             user_text = ears.listen_for_question()
             if not user_text:
-                speak("Speak up, mortal. I have no ears.")
+                awake = False      # 8 seconds of silence: back to sleep
+                if just_woke:
+                    speak("Speak up, mortal. I have no ears.")
+                else:
+                    print("[ears] nobody spoke, back to sleep")
                 continue
             print(f"You: {user_text}")
         else:
@@ -503,6 +623,8 @@ try:
         if next_station:
             start_radio(next_station)
             next_station = None
+            awake = False    # music is on, so wait for the wake word again
+
 finally:
     stop_music()
     eyes(False)
