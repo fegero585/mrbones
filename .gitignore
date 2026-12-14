@@ -7,3 +7,4 @@ test.wav
 models/
 *.onnx
 *.onnx.json
+mictest.wav
